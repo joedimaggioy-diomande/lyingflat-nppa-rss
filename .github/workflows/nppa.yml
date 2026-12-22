@@ -1,0 +1,78 @@
+name: NPPA
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '21 6 * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency: nppa-pages
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: github-pages
+    steps:
+      - run: python3 -m pip install lxml
+      - name: Genera RSS NPPA
+        shell: python
+        run: |
+          from pathlib import Path
+          from urllib.parse import urljoin
+          from datetime import datetime
+          import hashlib, re, subprocess, time
+          from lxml import html
+          import xml.etree.ElementTree as ET
+          base='https://www.nppa.gov.cn/bsfw/jggs/yxspjg/'
+          types={'jkwlyxspxx':'Giochi online importati','gcwlyxspxx':'Giochi online nazionali','yxspbgxx':'Modifiche alle autorizzazioni'}
+          def read(url):
+              time.sleep(1)
+              data=subprocess.check_output(['curl','-fsS','--retry','2','--max-time','35',url])
+              return html.fromstring(data.decode('utf-8'))
+          def add(parent,name,text):
+              e=ET.SubElement(parent,name)
+              e.text=text
+              return e
+          root=ET.Element('rss',version='2.0')
+          c=ET.SubElement(root,'channel')
+          add(c,'title','NPPA | Cina · Autorizzazioni videogiochi')
+          add(c,'link',base)
+          add(c,'language','it')
+          add(c,'description','Riepiloghi italiani per data del provvedimento. Nomi originali. Copertura limitata alle tabelle raggiungibili dalla prima pagina NPPA.')
+          links=list(dict.fromkeys(urljoin(base,u) for u in read(base).xpath('//a/@href') if re.search(r'/t[0-9]+_[0-9]+[.]html$',u) and urljoin(base,u).startswith(base)))
+          if not links: raise ValueError('Indice NPPA vuoto')
+          groups={}
+          for url in links:
+              kind=url[len(base):].split('/')[0]
+              if kind not in types:raise ValueError('Verificare nuova categoria '+url)
+              rows=0
+              for tr in read(url).xpath('//table//tr'):
+                  cells=[''.join(x.text_content().split()) for x in tr.xpath('./td')]
+                  if not cells or not cells[0].isdigit():continue
+                  date=datetime.strptime(cells[-1],'%Y年%m月%d日').date()
+                  groups.setdefault((date,kind,url),[]).append(cells[1:])
+                  rows+=1
+              if not rows: raise ValueError('Tabella vuota '+url)
+          for (date,kind,url),rows in sorted(groups.items(),reverse=True):
+              label=types[kind]
+              n=len(rows)
+              item=ET.SubElement(c,'item')
+              add(item,'title',f"{date:%d/%m/%Y} | {label} · {n} "+('voce' if n==1 else 'voci'))
+              body=f'NPPA · {label}. Data del provvedimento {date:%d/%m/%Y}. Voci nella tabella per questa data {n}. '
+              body+='Titoli in tabella (fino a tre) • '+', '.join(x[0] for x in rows[:3])+'. Consulta la fonte per editori, operatori e riferimenti ufficiali.'
+              add(item,'description',body)
+              add(item,'category',label)
+              add(item,'link',url)
+              key=str((date.isoformat(),kind,url,sorted(rows)))
+              add(item,'guid','urn:sha256:'+hashlib.sha256(key.encode()).hexdigest()).set('isPermaLink','false')
+          ET.indent(root)
+          out=Path('public/nppa.xml')
+          out.parent.mkdir(exist_ok=True)
+          ET.ElementTree(root).write(out, encoding='utf-8',xml_declaration=True)
+          items=ET.parse(out).findall('./channel/item')
+          assert len(items)==len(set(i.findtext('guid') for i in items))>0
+          print(len(links),len(items),sum(map(len,groups.values())))
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - uses: actions/deploy-pages@v4
